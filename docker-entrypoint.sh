@@ -133,10 +133,10 @@ if [ ! -f /etc/app_configured ]; then
     fi
 
     # Start again on the public address.
-    stop_serposcope
+    stop_serposcope || fail_install "Serposcope did not stop"
     sed -i 's|^serposcope.listenAddress=|#&|' "${conf_file}"
     service serposcope start
-    wait_for_serposcope || fail_install "Serposcope did not start"
+    wait_for_serposcope || fail_install "Serposcope did not start on its public address"
 
     # Finish App install: mark the installed callback pending (before the
     # configured marker, so a crash in between cannot lose it). It is sent in

@@ -24,9 +24,10 @@ Scenarios (each with its own volume, labelled and removed afterwards):
               the same volume with a different ADMIN_PASS (as if the customer
               had changed the password in Serposcope): the existing
               administrator is kept, one callback; then a restart
-During every first start, a probe asks the container's own address (the one the
-Appbox proxy connects to) for /create-admin. With this image it must never be
-open there; the 2.12.0 image is the control.
+In fresh, race, rejected and interrupted, a probe asks the container's own
+address (the one the Appbox proxy connects to) for /create-admin from before
+the start. With this image it must never be open there; the 2.12.0 image is
+the control.
 Callbacks go to a local mock API; api.cylo.net and api.cylo.io resolve to
 127.0.0.1 inside every container, so nothing reaches the real API.
 """
@@ -145,7 +146,8 @@ class SetupProbe(threading.Thread):
     """Asks for /create-admin on a container's own address, from before its start.
 
     seen counts the answers: 'closed' (nothing listens), 'open' (the form),
-    'done' (an administrator exists) and 'unclear'.
+    'done' (an administrator exists), any other HTTP status, and 'unclear' (no
+    HTTP answer).
     """
 
     def __init__(self, suffix):
@@ -172,9 +174,10 @@ class SetupProbe(threading.Thread):
             return 'closed' if isinstance(error.reason, ConnectionRefusedError) else 'unclear'
         except OSError:
             return 'unclear'
-        return {'200': 'open', '303 /login': 'done'}.get(status, 'unclear')
+        return {'200': 'open', '303 /login': 'done'}.get(status, status)
 
     def finish(self, *expected):
+        assert self.is_alive(), 'setup probe on ' + self.container + ' stopped early'
         self.stopping.set()
         self.join()
         seen = set(self.seen) - {'unclear'}
@@ -313,7 +316,7 @@ try:
     print('PASS empty: setup exits before Serposcope starts; no callback, nothing created', flush=True)
 
     fresh_email = 'gate+test@example.com'
-    fresh_password = hide('Gate&#+% "\\\'$' + secrets.token_hex(6) + ' =?;')
+    fresh_password = hide('Gate&#+% "\\\'$' + hide(secrets.token_hex(6)) + ' =?;')
     fresh_query = hide(secrets.token_urlsafe(18))
     fresh_header = hide(secrets.token_urlsafe(18))
     fresh_volume = volume('fresh')
@@ -392,8 +395,9 @@ try:
     interrupted_probe = SetupProbe('interrupted')
     interrupted = launch('interrupted', image, volume('interrupted'),
                          install_env('900001147', fresh_email, fresh_password))
+    deadline = time.time() + 1800
     while 'Creating the Serposcope administrator account.' not in all_logs(interrupted):
-        assert program_state(interrupted) not in ('EXITED', 'FATAL'), evidence(interrupted)
+        assert time.time() < deadline and program_state(interrupted) not in ('EXITED', 'FATAL'), evidence(interrupted)
     docker('kill', interrupted)
     assert '.appbox_install_pending' in volume_files(interrupted), 'setup finished before the container was killed'
     docker('start', interrupted)

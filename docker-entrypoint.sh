@@ -38,6 +38,12 @@ admin_login_works() {
     [[ "${status}" == 200 ]]
 }
 
+# Stop Serposcope with SIGTERM, so it closes its database. (The service script
+# kills it.)
+stop_serposcope() {
+    start-stop-daemon --stop --retry TERM/60/KILL/5 --pidfile /var/run/serposcope.pid
+}
+
 # Stop Serposcope, so /create-admin is not left open, and exit without
 # confirming the installation to Appbox.
 fail_install() {
@@ -102,6 +108,8 @@ if [ ! -f /etc/app_configured ]; then
         chown serposcope:staff "${install_pending}"
     fi
 
+    # Until the administrator is verified, Serposcope listens on 127.0.0.1 only.
+    sed -i 's|^#*serposcope.listenAddress=.*|serposcope.listenAddress=127.0.0.1|' "${conf_file}"
     service serposcope start
     wait_for_serposcope || fail_install "Serposcope did not start"
 
@@ -123,6 +131,12 @@ if [ ! -f /etc/app_configured ]; then
         rm -f "${install_pending}"
         echo "Serposcope administrator account created and verified."
     fi
+
+    # Start again on the public address.
+    stop_serposcope
+    sed -i 's|^serposcope.listenAddress=|#&|' "${conf_file}"
+    service serposcope start
+    wait_for_serposcope || fail_install "Serposcope did not start"
 
     # Finish App install: mark the installed callback pending (before the
     # configured marker, so a crash in between cannot lose it). It is sent in

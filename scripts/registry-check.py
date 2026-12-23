@@ -3,11 +3,13 @@
 import subprocess
 import sys
 
-EXPECTED = 'repo.cylo.net/serposcope:2.13.0-1'
+EXPECTED = 'repo.cylo.net/serposcope:2.13.0-2'
 # The image catalogue version 2.12.0 runs (repo.cylo.net/serposcope:latest
-# when 2.13.0-1 was built; it contains Serposcope 2.13.0). 2.13.0-1 is built
+# when 2.13.0-1 was built; it contains Serposcope 2.13.0). Releases are built
 # on it, and the upgrade test starts from it.
 CURRENT = 'repo.cylo.net/serposcope@sha256:b23931c7f39a8d046205780d919f6a4cdd81f5efa99e6dce7e8a3d117ff313ae'
+# The image catalogue version 2.13.0-1 runs; the previous test starts from it.
+PREVIOUS = 'repo.cylo.net/serposcope@sha256:3cf60e0968549efb6d243ba61365d1d23b25f592290d9847655d43edbff413f1'
 
 
 def require_absent(image):

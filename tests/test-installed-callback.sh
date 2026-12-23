@@ -261,10 +261,11 @@ sandbox_start_script() {
         -e 's|^\(admin_exists\)() {$|\1() { return 0; }; unused_\1() {|' \
         -e 's|^\(admin_login_works\)() {$|\1() { return 0; }; unused_\1() {|' \
         -e 's/^\( *\)curl /\1true /' \
+        -e 's/^\( *\)start-stop-daemon .*/\1true/' \
         -e 's|^tail -F /var/log/serposcope/startup.log$|exec "$@"|' \
         "${repo_root}/docker-entrypoint.sh" >"$1"
     # Every command that would touch the system or Serposcope must be stubbed.
-    if grep -vE '^ *#' "$1" | grep -qE '^ *(usermod|groupmod|chown|service|curl) |/var/log'; then
+    if grep -vE '^ *#' "$1" | grep -qE '^ *(usermod|groupmod|chown|service|curl|start-stop-daemon) |/var/log'; then
         echo "unsandboxed command left in the entrypoint" >"$1"
     fi
 }

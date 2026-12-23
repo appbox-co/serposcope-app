@@ -6,17 +6,28 @@ Usage: image-tests.py IMAGE
 Scenarios (each with its own volume, labelled and removed afterwards):
   empty       ADMIN_PASS empty on a new volume: Serposcope never starts,
               setup exits 1, no callback
-  fresh       new install with a password containing & # + % and a space:
-              the administrator logs in with it, /create-admin is closed, one
-              installed callback after that, no secret in any log
+  fresh       new install with a password containing & # + % " \\ ' $ and a
+              space: the administrator logs in with it, /create-admin is
+              closed, one installed callback after that, no secret in any log
   restart     the same container restarted: no setup, no callback
   race        the volume of a new install already has an administrator that
               someone else created: the installation credentials do not log
               in, so setup stops Serposcope and exits 1 without a callback
-  upgrade     the current published image installs, then this image starts on
+  rejected    new install with an email address that Serposcope refuses: setup
+              exits 1, no callback; started again with a valid one, it
+              completes with one callback
+  interrupted new install killed while it creates the administrator: the next
+              start completes it, one callback
+  previous    2.13.0-1 installs, then this image starts on the same volume: the
+              administrator is kept, one callback
+  upgrade     the image of catalogue version 2.12.0 installs, then this image starts on
               the same volume with a different ADMIN_PASS (as if the customer
               had changed the password in Serposcope): the existing
               administrator is kept, one callback; then a restart
+In fresh, race, rejected and interrupted, a probe asks the container's own
+address (the one the Appbox proxy connects to) for /create-admin from before
+the start. With this image it must never be open there; the 2.12.0 image is
+the control.
 Callbacks go to a local mock API; api.cylo.net and api.cylo.io resolve to
 127.0.0.1 inside every container, so nothing reaches the real API.
 """
@@ -131,6 +142,49 @@ def launch(suffix, selected_image, data_volume, env):
     return name
 
 
+class SetupProbe(threading.Thread):
+    """Asks for /create-admin on a container's own address, from before its start.
+
+    seen counts the answers: 'closed' (nothing listens), 'open' (the form),
+    'done' (an administrator exists), any other HTTP status, and 'unclear' (no
+    HTTP answer).
+    """
+
+    def __init__(self, suffix):
+        super().__init__(daemon=True)
+        self.container = run_id + '-' + suffix
+        self.seen = {}
+        self.stopping = threading.Event()
+        self.start()
+
+    def run(self):
+        while not self.stopping.is_set():
+            answer = self.ask()
+            self.seen[answer] = self.seen.get(answer, 0) + 1
+            time.sleep(0.05)
+
+    def ask(self):
+        address = docker('inspect', '-f', '{{.NetworkSettings.Networks.bridge.IPAddress}}', self.container,
+                         check=False).stdout.decode().strip()
+        if not re.fullmatch(r'[0-9.]+', address):
+            return 'closed'
+        try:
+            status = get_status('http://' + address, '/create-admin')
+        except urllib.error.URLError as error:
+            return 'closed' if isinstance(error.reason, ConnectionRefusedError) else 'unclear'
+        except OSError:
+            return 'unclear'
+        return {'200': 'open', '303 /login': 'done'}.get(status, status)
+
+    def finish(self, *expected):
+        assert self.is_alive(), 'setup probe on ' + self.container + ' stopped early'
+        self.stopping.set()
+        self.join()
+        seen = set(self.seen) - {'unclear'}
+        assert seen == set(expected), 'setup probe on ' + self.container + ' saw ' + str(self.seen)
+        print('PASS setup probe ' + self.container[len(run_id) + 1:] + ': ' + str(self.seen), flush=True)
+
+
 def all_logs(name):
     """Container log plus the supervisor, Serposcope and old create-admin logs."""
     text = subprocess.run(['docker', 'logs', name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -154,10 +208,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def get_status(name, path):
+def get_status(base, path):
     opener = urllib.request.build_opener(NoRedirect)
     try:
-        with opener.open(base_url(name) + path, timeout=10) as response:
+        with opener.open(base + path, timeout=10) as response:
             return str(response.status)
     except urllib.error.HTTPError as error:
         return str(error.code) + ' ' + urllib.parse.urlsplit(error.headers.get('Location', '')).path
@@ -165,7 +219,7 @@ def get_status(name, path):
 
 def answering(name):
     try:
-        get_status(name, '/')
+        get_status(base_url(name), '/')
         return True
     except (urllib.error.URLError, ConnectionError, OSError):
         return False
@@ -246,6 +300,7 @@ try:
 
     legacy_password = hide('Legacy' + secrets.token_hex(6))
     legacy_volume = volume('upgrade')
+    baseline_probe = SetupProbe('baseline')
     baseline = launch('baseline', registry.CURRENT, legacy_volume,
                       install_env('900001141', 'legacy@example.com', legacy_password))
 
@@ -261,16 +316,18 @@ try:
     print('PASS empty: setup exits before Serposcope starts; no callback, nothing created', flush=True)
 
     fresh_email = 'gate+test@example.com'
-    fresh_password = hide('Gate&#+% ' + secrets.token_hex(6) + ' =?;')
+    fresh_password = hide('Gate&#+% "\\\'$' + hide(secrets.token_hex(6)) + ' =?;')
     fresh_query = hide(secrets.token_urlsafe(18))
     fresh_header = hide(secrets.token_urlsafe(18))
     fresh_volume = volume('fresh')
+    fresh_probe = SetupProbe('fresh')
     fresh = launch('fresh', image, fresh_volume,
                    install_env('900001143', fresh_email, fresh_password, fresh_query, fresh_header))
     wait_until(fresh, lambda: callbacks_for('900001143'), 'installed callback')
     sent = callbacks_for('900001143')
     assert len(sent) == 1 and sent[0]['query_token'] == fresh_query and sent[0]['header_token'] == fresh_header, sent
-    assert get_status(fresh, '/create-admin') == '303 /login'
+    fresh_probe.finish('closed', 'done')
+    assert get_status(base_url(fresh), '/create-admin') == '303 /login'
     assert login(fresh, fresh_email, fresh_password), 'installation credentials do not log in'
     assert not login(fresh, fresh_email, fresh_password.split('&')[0]), 'truncated password logs in'
     assert not login(fresh, 'test@test.com', 'test123'), 'old default administrator logs in'
@@ -303,19 +360,72 @@ try:
     # Someone else created the administrator before this installation could.
     touch_pending(fresh)
     race_password = hide('Race' + secrets.token_hex(6))
+    race_probe = SetupProbe('race')
     race = launch('race', image, fresh_volume,
                   install_env('900001144', 'race@example.com', race_password, hide(secrets.token_urlsafe(16))))
     wait_until(race, lambda: program_state(race) in ('EXITED', 'FATAL'), 'race setup exit', 1800)
     time.sleep(3)
     assert 'does not accept the installation credentials' in all_logs(race), evidence(race)
     assert not answering(race), 'Serposcope left running after failed verification'
+    race_probe.finish('closed')
     assert not callbacks_for('900001144'), 'callback sent after failed verification'
     assert '.appbox_install_pending' in volume_files(race)
     check_no_secrets(race)
     print('PASS race: unverified administrator, Serposcope stopped, exit 1, no callback', flush=True)
 
+    rejected_volume = volume('rejected')
+    rejected_probe = SetupProbe('rejected')
+    rejected = launch('rejected', image, rejected_volume,
+                      install_env('900001145', 'not-an-address', fresh_password))
+    wait_until(rejected, lambda: program_state(rejected) in ('EXITED', 'FATAL'), 'rejected setup exit', 1800)
+    time.sleep(3)
+    rejected_probe.finish('closed')
+    assert 'Serposcope setup failed: the administrator account was not created' in all_logs(rejected), evidence(rejected)
+    assert not callbacks_for('900001145'), 'callback sent after a refused administrator'
+    assert '.appbox_install_pending' in volume_files(rejected)
+    check_no_secrets(rejected)
+    docker('stop', '--time', '20', rejected)
+    retried = launch('rejected-retry', image, rejected_volume, install_env('900001146', fresh_email, fresh_password))
+    wait_until(retried, lambda: callbacks_for('900001146'), 'retry callback')
+    assert login(retried, fresh_email, fresh_password)
+    assert '.appbox_install_pending' not in volume_files(retried)
+    docker('stop', '--time', '20', retried)
+    print('PASS rejected: exit 1, no callback; the next attempt completes, one callback', flush=True)
+
+    interrupted_probe = SetupProbe('interrupted')
+    interrupted = launch('interrupted', image, volume('interrupted'),
+                         install_env('900001147', fresh_email, fresh_password))
+    deadline = time.time() + 1800
+    while 'Creating the Serposcope administrator account.' not in all_logs(interrupted):
+        assert time.time() < deadline and program_state(interrupted) not in ('EXITED', 'FATAL'), evidence(interrupted)
+    docker('kill', interrupted)
+    assert '.appbox_install_pending' in volume_files(interrupted), 'setup finished before the container was killed'
+    docker('start', interrupted)
+    wait_until(interrupted, lambda: callbacks_for('900001147'), 'interrupted callback')
+    interrupted_probe.finish('closed', 'done')
+    assert len(callbacks_for('900001147')) == 1
+    assert login(interrupted, fresh_email, fresh_password)
+    assert '.appbox_install_pending' not in volume_files(interrupted)
+    check_no_secrets(interrupted)
+    docker('stop', '--time', '20', interrupted)
+    print('PASS interrupted: setup killed part-way completes on the next start, one callback', flush=True)
+
+    previous_volume = volume('previous')
+    previous = launch('previous', registry.PREVIOUS, previous_volume,
+                      install_env('900001148', fresh_email, fresh_password))
+    wait_until(previous, lambda: callbacks_for('900001148'), '2.13.0-1 callback')
+    assert login(previous, fresh_email, fresh_password)
+    docker('stop', '--time', '20', previous)
+    replaced = launch('previous-new', image, previous_volume, install_env('900001149', fresh_email, fresh_password))
+    wait_until(replaced, lambda: callbacks_for('900001149'), 'callback after 2.13.0-1')
+    assert 'Serposcope already has an administrator account; keeping it.' in all_logs(replaced), evidence(replaced)
+    assert login(replaced, fresh_email, fresh_password)
+    docker('stop', '--time', '20', replaced)
+    print('PASS previous: a 2.13.0-1 install keeps its administrator, one callback', flush=True)
+
     wait_until(baseline, lambda: answering(baseline) and login(baseline, 'legacy@example.com', legacy_password),
                'current image install')
+    baseline_probe.finish('closed', 'open', 'done')
     docker('stop', '--time', '20', baseline)
     changed_env = install_env('900001141', 'legacy@example.com', hide('Changed' + secrets.token_hex(6)))
     upgraded = launch('upgraded', image, legacy_volume, changed_env)
@@ -326,7 +436,7 @@ try:
     assert len(callbacks_for('900001141')) == 1
     assert login(upgraded, 'legacy@example.com', legacy_password), 'existing administrator lost'
     assert not login(upgraded, 'legacy@example.com', changed_env['ADMIN_PASS'])
-    assert get_status(upgraded, '/create-admin') == '303 /login'
+    assert get_status(base_url(upgraded), '/create-admin') == '303 /login'
     check_runtime(upgraded)
     check_no_secrets(upgraded)
     docker('restart', '--time', '20', upgraded)
